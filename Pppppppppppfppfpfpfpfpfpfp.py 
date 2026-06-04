@@ -1,0 +1,948 @@
+import logging
+import asyncio
+import json
+import os
+import time
+import datetime
+import random
+import re
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
+from telegram.error import RetryAfter, Forbidden, InvalidToken, BadRequest
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ConversationHandler, TypeHandler, ApplicationHandlerStop
+
+# الإعدادات الأساسية
+MY_ID = 8305060585
+TOKEN = "8571380058:AAFCpnTXXS2CfrjQoBO09aWohb6R1JasxVQ"
+DATA_FILE = "bot_data.json"
+
+# الحالات (States) الخاصة بالمحادثة
+(TARGET, MSG_TEXT, COUNT, SELECT_BOTS, ADMIN_MENU, 
+ BROADCAST_MSG, BAN_USER, UNBAN_USER, ADD_BOT, DEL_BOT,
+ ADD_ADMIN_ST, DEL_ADMIN_ST, ADD_CH_LINK, DEL_CH_ST,
+ WAIT_CAPTCHA, WAIT_TERMS, REDEEM_CODE, ADD_CODE, DEL_VIP_ST) = range(19)
+
+def get_style():
+    return random.choice(["success", "danger", "primary"])
+
+def escape_markdown_v2(text):
+    escape_chars = r'_*[]()~`>#+-=|{}.!'
+    return re.sub(r'([%s])' % re.escape(escape_chars), r'\\\1', str(text))
+
+def load_data():
+    default_db = {
+        'users': {}, 
+        'banned': [], 
+        'usernames': {}, 
+        'stats': {'sent_messages': 0}, 
+        'extra_bots': {}, 
+        'channels': [], 
+        'admins': [],
+        'codes': {} 
+    }
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, 'r') as f:
+                data = json.load(f)
+                if 'users' in data and isinstance(data['users'], dict):
+                    for uid, udata in data['users'].items():
+                        if 'last_gift_date' not in udata:
+                            udata['last_gift_date'] = ""
+                return data
+        except Exception as e:
+            print("DB Load Error:", e)
+            pass
+    return default_db
+
+db = load_data()
+active_spams = set()
+
+def save():
+    with open(DATA_FILE, 'w') as f: json.dump(db, f)
+
+def init_user(user_id, name="مستخدم"):
+    uid = str(user_id)
+    if uid not in db['users']:
+        db['users'][uid] = {
+            'agreed': False, 'vip_expiry': 0, 'points': 0, 
+            'daily_spams': 0, 'last_spam_date': "", 'last_gift_date': "", 'name': name
+        }
+
+def is_vip(user_id):
+    if user_id == MY_ID or user_id in db.get('admins', []): return True
+    uid = str(user_id)
+    if uid in db['users'] and db['users'][uid].get('vip_expiry', 0) > time.time():
+        return True
+    return False
+
+def parse_duration(d_str):
+    d_str = d_str.lower()
+    if 'min' in d_str: return int(d_str.replace('min','')) * 60
+    if 'h' in d_str: return int(d_str.replace('h','')) * 3600
+    if 'day' in d_str: return int(d_str.replace('day','')) * 86400
+    return 0
+
+cancel_markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ إلغاء العملية", callback_data='cancel_process', style=get_style())]])
+
+def get_progress_bar(current, total):
+    if total == 0: return ""
+    percent = int((current / total) * 10)
+    bar = "█" * percent + "░" * (10 - percent)
+    return f"🚀 جاري الإرسال: {int((current / total) * 100)}%\n[{bar}] ({current}/{total})\nارسل \n/stp \nلايقاف السبام للشخص "
+
+# الفحص الأمني الشامل والذكي (يفحص الحظر والاشتراك عند كل كليك أو رسالة)
+async def global_security_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user:
+        return
+
+    user_id = update.effective_user.id
+    uid = str(user_id)
+
+    # 1. نظام الحظر الصارم (يفحص عند كل ضغطة ويغلق البوت تماماً أمام المحظور)
+    if user_id != MY_ID and user_id in db.get('banned', []):
+        text = "🔴 عذراً، لقد تم حظرك من استخدام البوت بواسطة الإدارة ولا يمكنك التفاعل معه نهائياً."
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("⚠️ أنت محظور من الإدارة!", show_alert=True)
+                await update.callback_query.message.edit_text(text)
+            except: pass
+        elif update.message:
+            try: await update.message.reply_text(text)
+            except: pass
+        raise ApplicationHandlerStop()
+
+    # استثناء المالك والأدمنية وزر التحقق من فحص الاشتراك الإجباري لراحة العمل
+    if user_id == MY_ID or user_id in db.get('admins', []):
+        return
+
+    if update.callback_query and update.callback_query.data == "check_sub_again":
+        return
+
+    # 2. نظام الاشتراك الإجباري (لا يتم تفعيله إلا إذا وافق المستخدم على الشروط واحتسبت النقطة أولاً)
+    if uid in db['users'] and db['users'][uid].get('agreed', False):
+        not_joined = []
+        for ch in db.get('channels', []):
+            try:
+                member = await context.bot.get_chat_member(chat_id=ch['username'], user_id=user_id)
+                if member.status in ['left', 'kicked']: 
+                    not_joined.append(ch)
+            except Exception:
+                continue 
+                
+        if not_joined:
+            keyboard = []
+            for idx, ch in enumerate(not_joined):
+                keyboard.append([InlineKeyboardButton(f"📢 رابط القناة {idx+1}", url=ch['link'], style=get_style())])
+            keyboard.append([InlineKeyboardButton("🔄 تحقق من الاشتراك", callback_data="check_sub_again", style=get_style())])
+            
+            text = "⚠️ *عذراً\\! يجب عليك الاشتراك في قنوات البوت أولاً لتتمكن من استخدامه:*"
+            
+            if update.callback_query:
+                try:
+                    await update.callback_query.answer("⚠️ يرجى الاشتراك في القنوات أولاً لتفعيل الزر!", show_alert=True)
+                    await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+                except Exception:
+                    try:
+                        await update.callback_query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+                    except: pass
+            elif update.message:
+                try: await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+                except: pass
+                
+            raise ApplicationHandlerStop()
+
+async def check_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user_id = update.effective_user.id
+    if user_id == MY_ID or user_id in db.get('admins', []): return True
+        
+    not_joined = []
+    for ch in db.get('channels', []):
+        try:
+            member = await context.bot.get_chat_member(chat_id=ch['username'], user_id=user_id)
+            if member.status in ['left', 'kicked']: not_joined.append(ch)
+        except Exception:
+            continue 
+            
+    if not_joined:
+        keyboard = []
+        for idx, ch in enumerate(not_joined):
+            keyboard.append([InlineKeyboardButton(f"📢 رابط القناة {idx+1}", url=ch['link'], style=get_style())])
+        keyboard.append([InlineKeyboardButton("🔄 تحقق من الاشتراك", callback_data="check_sub_again", style=get_style())])
+        
+        text = "⚠️ *عذراً\\! يجب عليك الاشتراك في قنوات البوت أولاً لتتمكن من استخدامه:*"
+        if update.callback_query: 
+            try: await update.callback_query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+            except: await update.callback_query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+        else: 
+            await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="MarkdownV2")
+        return False
+    return True
+
+def get_terms_text(user_name):
+    return (
+        f"نرحب بك يا عزيزي {user_name} في بوتنا الاحترافي 🚀\n"
+        "يجب قراءة الشروط التالية للموافقة على الاستخدام:\n\n"
+        "① البوت معمول لاغراض عقلانية لا احتمل اي عواقب للاستخدام السيء.\n"
+        "② يجب على المستلم (الضحية) عمل دخول اي (start) داخل هذا البوت لكي تصله الرسائل.\n"
+        "③ في قسم إضافة بوت مساند، يجب على الشخص (الضحية) أيضاً أن يكون عامل start داخل البوت المساند الخاص بك.\n"
+    )
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    uid = str(user.id)
+    
+    if user.username:
+        db['usernames'][user.username.lower()] = user.id
+        db['usernames'][f"@{user.username.lower()}"] = user.id
+        save()
+
+    # إذا كان المستخدم جديداً كلياً، نطلب الكابتشا أولاً ثم الشروط قبل التحقق من اشتراكه بقنوات البوت
+    if uid not in db['users']:
+        init_user(uid, user.first_name)
+        save()
+        if user.id != MY_ID:
+            try:
+                await context.bot.send_message(chat_id=MY_ID, text=f"🔔 **دخول جديد للبوت!**\nالاسم: {user.first_name}\nالآيدي: `{user.id}`\nالمعرف: @{user.username}", parse_mode='Markdown')
+            except: pass
+            
+        ref_id = None
+        args = context.args if context.args else []
+        if args and args[0].isdigit():
+            if args[0] != uid:
+                ref_id = args[0]
+                
+        num1, num2 = random.randint(1, 10), random.randint(1, 10)
+        correct_ans = num1 + num2
+        context.user_data['captcha_answer'] = correct_ans
+        context.user_data['ref_id'] = ref_id
+        
+        options = [correct_ans, correct_ans + random.randint(1, 5), correct_ans - random.randint(1, 5)]
+        random.shuffle(options)
+        
+        keyboard = []
+        for opt in options:
+            keyboard.append(InlineKeyboardButton(str(opt), callback_data=f"cap_{opt}", style=get_style()))
+        
+        await update.message.reply_text(
+            f"🤖 للتحقق من أنك إنسان ولست حساب وهمي، ما هو حاصل جمع:\n{num1} + {num2} = ؟\n(اختر الإجابة الصحيحة من الأزرار أدناه)",
+            reply_markup=InlineKeyboardMarkup([keyboard])
+        )
+        return WAIT_CAPTCHA
+
+    user_data_db = db['users'][uid]
+    user_data_db['name'] = user.first_name
+    save()
+    
+    if not user_data_db.get('agreed', False):
+        keyboard = [[InlineKeyboardButton("✅ فهمت", callback_data='agree_terms', style=get_style())]]
+        if update.callback_query:
+            await update.callback_query.message.reply_text(get_terms_text(user.first_name), reply_markup=InlineKeyboardMarkup(keyboard))
+        else:
+            await update.message.reply_text(get_terms_text(user.first_name), reply_markup=InlineKeyboardMarkup(keyboard))
+        return WAIT_TERMS
+
+    # هنا تم تأكيد الحساب والشروط، الآن نفحص قنوات الاشتراك الإجباري
+    if not await check_subscription(update, context): return ConversationHandler.END
+
+    today = str(datetime.date.today())
+    if user_data_db.get('last_spam_date') != today:
+        user_data_db['daily_spams'] = 0
+        user_data_db['last_spam_date'] = today
+        save()
+
+    if is_vip(user.id):
+        remaining_spams = "غير محدود ♾️"
+        vip_status = "👑 VIP مدفوع"
+    else:
+        rem_count = 5 - user_data_db.get('daily_spams', 0)
+        remaining_spams = f"{rem_count} مرات" if rem_count > 0 else "0 (استخدم نقاطك)"
+        vip_status = "مجاني (5 أشخاص يومياً)"
+
+    bot_info = await context.bot.get_me()
+    ref_link = f"https://t.me/{bot_info.username}?start={user.id}"
+    
+    v_status_esc = escape_markdown_v2(vip_status)
+    v_name_esc = escape_markdown_v2(user.first_name)
+    v_points_esc = escape_markdown_v2(user_data_db.get('points', 0))
+    v_link_esc = escape_markdown_v2(ref_link)
+    v_rem_esc = escape_markdown_v2(remaining_spams)
+
+    welcome_text = (
+        f"مرحباً بك يا {v_name_esc} في البوت الصاروخي\\! 🚀\n\n"
+        f"💠 *حالة الحساب:* {v_status_esc}\n"
+        f"🎯 *المحاولات المتبقية اليوم:* {v_rem_esc}\n"
+        f"💰 *نقاط الإحالة:* {v_points_esc} \\(كل نقطة \\= \\+مرة سبام\\)\n\n"
+        f"🔗 *رابط الدعوة الخاص بك:*\n`{v_link_esc}`\n\n"
+        "أداة الإرسال الأكثر سرعة وتطوراً في تيليجرام\\.\n"
+        "👨‍💻 المطور: @ouui\\_8\n"
+        "اختر ما تريد القيام به من الأزرار أدناه:"
+    )
+    
+    keyboard = [
+        [InlineKeyboardButton("⚡ إرسال رسالة صاروخية (سبام)", callback_data='start_spam', style=get_style())],
+        [InlineKeyboardButton("🎁 الهدية اليومية", callback_data='daily_gift', style=get_style()),
+         InlineKeyboardButton("🔑 استخدام كود VIP", callback_data='redeem_code_btn', style=get_style())],
+        [InlineKeyboardButton("🔗 مشاركة رابط الدعوة", url=f"https://t.me/share/url?url={ref_link}&text=أقوى بوت سبام على تليجرام، ادخل من الرابط الخاص بي!", style=get_style())],
+        [InlineKeyboardButton("🤖 تسجيل بوت مساند", callback_data='user_add_bot', style=get_style()), 
+         InlineKeyboardButton("🗑️ حذف بوت مساند", callback_data='user_del_bot', style=get_style())],
+        [InlineKeyboardButton("⚠️ ملاحظات", callback_data='show_notes', style=get_style())],
+        [InlineKeyboardButton("📢 قناة التحديثات", url="https://t.me/ouui_8", style=get_style()), 
+         InlineKeyboardButton("👨‍💻 تواصل", url="https://t.me/ouui_8", style=get_style())]
+    ]
+    
+    if update.callback_query:
+        await update.callback_query.message.edit_text(welcome_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='MarkdownV2')
+    else:
+        await update.message.reply_text(welcome_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='MarkdownV2')
+    return ConversationHandler.END
+
+async def handle_captcha_inline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    ans = int(query.data.split('_')[1])
+    correct_ans = context.user_data.get('captcha_answer')
+    
+    if ans == correct_ans:
+        keyboard = [[InlineKeyboardButton("✅ فهمت", callback_data='agree_terms', style=get_style())]]
+        await query.message.edit_text(get_terms_text(update.effective_user.first_name), reply_markup=InlineKeyboardMarkup(keyboard))
+        return WAIT_TERMS
+    else:
+        num1, num2 = random.randint(1, 10), random.randint(1, 10)
+        correct_ans = num1 + num2
+        context.user_data['captcha_answer'] = correct_ans
+        
+        options = [correct_ans, correct_ans + random.randint(1, 3), correct_ans - random.randint(1, 3)]
+        random.shuffle(options)
+        
+        keyboard = []
+        for opt in options:
+            keyboard.append(InlineKeyboardButton(str(opt), callback_data=f"cap_{opt}", style=get_style()))
+            
+        await query.message.edit_text(
+            f"❌ إجابة خاطئة. حاول مجدداً:\n{num1} + {num2} = ؟",
+            reply_markup=InlineKeyboardMarkup([keyboard])
+        )
+        return WAIT_CAPTCHA
+
+async def terms_agreed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid = str(update.effective_user.id)
+    
+    # 1. تفعيل حالة الموافقة أولاً
+    db['users'][uid]['agreed'] = True
+    
+    # 2. احتساب النقطة للشخص الداعي (الشخص A) فوراً عند ضغط زر "فهمت"
+    ref_id = context.user_data.get('ref_id')
+    if ref_id and ref_id in db['users']:
+        db['users'][ref_id]['points'] = db['users'][ref_id].get('points', 0) + 1
+        try:
+            await context.bot.send_message(
+                chat_id=int(ref_id), 
+                text=f"🎉 مبروك! دخل شخص جديد ({update.effective_user.first_name}) عبر رابطك وتجاوز التحقق بنجاح.\n✅ تمت إضافة 1 نقطة لرصيدك!"
+            )
+        except: pass
+        context.user_data['ref_id'] = None # تصفير المتغير لضمان عدم التكرار
+
+    save()
+    
+    # 3. توجيه الحساب إلى الدالة start التي ستتولى فحص اشتراكه الإجباري فوراً بعد احتساب النقطة
+    await start(update, context)
+
+async def show_notes_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.message.reply_text(get_terms_text(update.effective_user.first_name))
+    return ConversationHandler.END
+
+async def check_sub_again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if await check_subscription(update, context):
+        await query.message.reply_text("✅ شكراً لك على الاشتراك! تم تفعيل ميزات البوت الآن.")
+        await start(update, context)
+
+async def daily_gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = str(update.effective_user.id)
+    today = str(datetime.date.today())
+    
+    user_data = db['users'].get(user_id)
+    if not user_data: 
+        await query.answer()
+        return ConversationHandler.END
+        
+    if user_data.get('last_gift_date') == today:
+        await query.answer("🎁 لقد حصلت على هديتك اليوم بالفعل! عد غداً بعد الساعة 00:00 منتصف الليل.", show_alert=True)
+    else:
+        user_data['last_gift_date'] = today
+        user_data['points'] = user_data.get('points', 0) + 1
+        save()
+        await query.answer("🎉 مبروك! لقد حصلت على 1 نقطة كهدية يومية.", show_alert=True)
+        await start(update, context)
+        
+    return ConversationHandler.END
+
+async def redeem_code_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.message.reply_text("🔑 أرسل كود الـ VIP الآن:", reply_markup=cancel_markup)
+    return REDEEM_CODE
+
+async def redeem_code_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    code = update.message.text.strip()
+    user_id = str(update.effective_user.id)
+    
+    if 'codes' in db and code in db['codes']:
+        code_data = db['codes'][code]
+        if code_data['count'] > 0:
+            dur_seconds = parse_duration(code_data['duration'])
+            now = time.time()
+            
+            current_expiry = db['users'][user_id].get('vip_expiry', 0)
+            if current_expiry < now: current_expiry = now
+            
+            db['users'][user_id]['vip_expiry'] = current_expiry + dur_seconds
+            db['users'][user_id]['vip_code'] = code
+            db['users'][user_id]['notified_expiry'] = False 
+
+            db['codes'][code]['count'] -= 1
+            if db['codes'][code]['count'] <= 0:
+                del db['codes'][code]
+            save()
+            
+            duration_str = code_data['duration']
+            await update.message.reply_text(f"✅🎉 تم تفعيل اشتراك VIP بنجاح!\n⏳ مدة التفعيل: {duration_str}\nمبروك لك المميزات المفتوحة.")
+            
+            try:
+                username = f"@{update.effective_user.username}" if update.effective_user.username else "بدون معرف"
+                admin_notification = (
+                    "🔔 **إشعار تفعيل كود VIP جديد!** 👑\n\n"
+                    f"👤 **اسم المستخدم:** {update.effective_user.first_name}\n"
+                    f"💠 **اليوزر:** {username}\n"
+                    f"🆔 **الآيدي:** `{user_id}`\n"
+                    f"🔑 **الكود المُستخدم:** `{code}`\n"
+                    f"⏳ **مدة الاشتراك:** `{duration_str}`"
+                )
+                await context.bot.send_message(chat_id=MY_ID, text=admin_notification, parse_mode='Markdown')
+            except Exception:
+                pass
+        else:
+            await update.message.reply_text("⚠️ هذا الكود انتهت صلاحيته أو استنفد عدد مرات استخدامه.", reply_markup=cancel_markup)
+    else:
+        await update.message.reply_text("⚠️ كود خاطئ أو غير موجود.", reply_markup=cancel_markup)
+    return ConversationHandler.END
+
+def get_admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 حالة البوت", callback_data='stats', style=get_style()), InlineKeyboardButton("📢 إذاعة للجميع", callback_data='broadcast', style=get_style())],
+        [InlineKeyboardButton("🚫 إدارة الحظر", callback_data='menu_bans', style=get_style()), InlineKeyboardButton("👥 إدارة الأدمنية", callback_data='menu_admins', style=get_style())],
+        [InlineKeyboardButton("🔐 الاشتراك الإجباري", callback_data='menu_channels', style=get_style()), InlineKeyboardButton("👑 إدارة الـ VIP", callback_data='menu_vip', style=get_style())],
+        [InlineKeyboardButton("🏆 أكثر 5 جمعوا نقاط", callback_data='top_points', style=get_style())]
+    ])
+
+async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != MY_ID: return ConversationHandler.END 
+    await update.message.reply_text("👑 **لوحة تحكم المالك المتطورة جداً:**", reply_markup=get_admin_keyboard(), parse_mode='Markdown')
+    return ADMIN_MENU
+
+async def admin_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data == 'stats':
+        vips = sum(1 for u in db['users'].values() if u.get('vip_expiry',0) > time.time())
+        text = f"📊 **إحصائيات البوت القوي:**\n\n👥 الأعضاء: {len(db['users'])}\n👑 أعضاء VIP: {vips}\n🚫 المحظورين: {len(db['banned'])}\n👥 الأدمنية المحميين: {len(db.get('admins', []))}\n🔐 قنوات الاشتراك: {len(db.get('channels', []))}\n📩 إجمالي الرسائل المرسلة: {db['stats']['sent_messages']}"
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]), parse_mode='Markdown')
+        return ADMIN_MENU
+        
+    elif data == 'broadcast':
+        await query.message.reply_text("📢 أرسل الرسالة التي تريد إذاعتها لجميع أعضاء البوت:", reply_markup=cancel_markup)
+        return BROADCAST_MSG
+        
+    elif data == 'menu_bans':
+        keyboard = [[InlineKeyboardButton("🔴 حظر", callback_data='btn_ban_prompt', style=get_style()), InlineKeyboardButton("🟢 فك حظر", callback_data='btn_unban_prompt', style=get_style())],
+                    [InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]
+        await query.message.edit_text("🚫 **إدارة نظام الحظر المتطور:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        return ADMIN_MENU
+    elif data == 'btn_ban_prompt':
+        await query.message.reply_text("🔴 أرسل آيدي الشخص لحظره:", reply_markup=cancel_markup); return BAN_USER
+    elif data == 'btn_unban_prompt':
+        await query.message.reply_text("🟢 أرسل آيدي الشخص لفك حظره:", reply_markup=cancel_markup); return UNBAN_USER
+        
+    elif data == 'menu_admins':
+        keyboard = [[InlineKeyboardButton("➕ إضافة", callback_data='btn_add_admin', style=get_style()), InlineKeyboardButton("🗑️ حذف", callback_data='btn_del_admin', style=get_style())],
+                    [InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]
+        await query.message.edit_text("👥 **إدارة الأدمنية:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        return ADMIN_MENU
+    elif data == 'btn_add_admin':
+        await query.message.reply_text("👥 أرسل آيدي الشخص المراد تعيينه:", reply_markup=cancel_markup); return ADD_ADMIN_ST
+    elif data == 'btn_del_admin':
+        await query.message.reply_text("🗑️ أرسل آيدي الأدمن لإزالته:", reply_markup=cancel_markup); return DEL_ADMIN_ST
+
+    elif data == 'menu_vip':
+        keyboard = [[InlineKeyboardButton("➕ إنشاء كود VIP", callback_data='btn_add_code', style=get_style()), InlineKeyboardButton("🗑️ نزع VIP من شخص", callback_data='btn_del_vip', style=get_style())],
+                    [InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]
+        await query.message.edit_text("👑 **إدارة اشتراكات وأكواد الـ VIP:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        return ADMIN_MENU
+    elif data == 'btn_add_code':
+        await query.message.reply_text("أرسل الكود بالصيغة التالية:\nالكود عدد_الاشخاص الوقت\n\nمثال:\nVs 1 15min\nWw 2 2day", reply_markup=cancel_markup)
+        return ADD_CODE
+    elif data == 'btn_del_vip':
+        await query.message.reply_text("أرسل آيدي الشخص لنزع صلاحية VIP منه:", reply_markup=cancel_markup)
+        return DEL_VIP_ST
+
+    elif data == 'menu_channels':
+        channels_list = db.get('channels', [])
+        text = "🔐 **إدارة نظام الاشتراك الإجباري الفوري:**\n\n"
+        for ch in channels_list: text += f"🔗 يوزر/رابط: {ch['link']}\n"
+        keyboard = [[InlineKeyboardButton("➕ إضافة قناة", callback_data='btn_add_ch', style=get_style()), InlineKeyboardButton("🗑️ حذف قناة", callback_data='btn_del_ch', style=get_style())],
+                    [InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        return ADMIN_MENU
+    elif data == 'btn_add_ch':
+        await query.message.reply_text("🔐 أرسل رابط القناة أو اليوزر (مثال: @ouui_8 أو https://t.me/ouui_8):", reply_markup=cancel_markup)
+        return ADD_CH_LINK
+    elif data == 'btn_del_ch':
+        await query.message.reply_text("🗑️ أرسل اليوزر أو الرابط للقناة المراد حذفها:", reply_markup=cancel_markup)
+        return DEL_CH_ST
+        
+    elif data == 'top_points':
+        sorted_users = sorted(db['users'].items(), key=lambda x: x[1].get('points', 0), reverse=True)
+        top_5 = [u for u in sorted_users if u[1].get('points', 0) > 0][:5]
+        
+        text = "🏆 *أكثر 5 أشخاص جمعوا نقاط دعوة:*\n\n"
+        if not top_5:
+            text += "لا يوجد أحد جمع نقاط حتى الآن\\."
+        else:
+            for idx, (user_id, u_data) in enumerate(top_5):
+                name = u_data.get('name', 'مستخدم غير معروف')
+                safe_name = escape_markdown_v2(name.replace('[', '').replace(']', ''))
+                points = escape_markdown_v2(str(u_data.get('points', 0)))
+                text += f"{idx+1}\\. [{safe_name}](tg://user?id={user_id}) \\- {points} نقطة\n"
+                
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]), parse_mode='MarkdownV2')
+        return ADMIN_MENU
+        
+    elif data == 'back_to_admin':
+        await query.message.edit_text("👑 **لوحة تحكم المالك المتطورة جداً:**", reply_markup=get_admin_keyboard(), parse_mode='Markdown')
+        return ADMIN_MENU
+
+async def cancel_process(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query:
+        await query.answer()
+        await query.message.edit_text("❌ تم إلغاء العملية الجارية والعودة بنجاح.")
+    else:
+        await update.message.reply_text("❌ تم إلغاء العملية.")
+    return ConversationHandler.END
+
+async def user_add_bot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.message.reply_text("🤖 أرسل (التوكن Token) الخاص بالبوت الجديد ليتم ربطه بحسابك:", reply_markup=cancel_markup)
+    return ADD_BOT
+
+async def add_bot_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    token = update.message.text.strip()
+    user_id = str(update.effective_user.id) 
+    if user_id not in db['extra_bots']: db['extra_bots'][user_id] = []
+    if token not in db['extra_bots'][user_id]:
+        db['extra_bots'][user_id].append(token)
+        save()
+        await update.message.reply_text(f"✅ تم ربط البوت بحسابك بنجاح!")
+    else: await update.message.reply_text("⚠️ هذا التوكن مسجل في حسابك بالفعل.")
+    return ConversationHandler.END
+
+async def user_del_bot_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.message.reply_text("🗑️ أرسل (التوكن Token) الخاص بالبوت الذي تريد حذفه من حسابك:", reply_markup=cancel_markup)
+    return DEL_BOT
+
+async def del_bot_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    token = update.message.text.strip()
+    user_id = str(update.effective_user.id)
+    if user_id in db['extra_bots'] and token in db['extra_bots'][user_id]:
+        db['extra_bots'][user_id].remove(token)
+        save()
+        await update.message.reply_text("✅ تم حذف البوت المساند من حسابك بنجاح.")
+    else: await update.message.reply_text("⚠️ هذا التوكن غير موجود في حسابك.")
+    return ConversationHandler.END
+
+async def start_spam_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = update.effective_user.id
+    uid = str(user_id)
+    today = str(datetime.date.today())
+    
+    if uid in db['users'] and db['users'][uid].get('last_spam_date') != today:
+        db['users'][uid]['daily_spams'] = 0
+        db['users'][uid]['last_spam_date'] = today
+        save()
+        
+    if not is_vip(user_id):
+        user_data_db = db['users'][uid]
+        if user_data_db.get('daily_spams', 0) >= 5 and user_data_db.get('points', 0) <= 0:
+            await query.message.reply_text("🔴 عذراً، لقد استنفدت محاولاتك المجانية الـ 5 اليوم، ولا تملك نقاط دعوة إضافية.\nاستخدم رابط الدعوة لجمع النقاط أو قم بترقية حسابك إلى VIP.")
+            return ConversationHandler.END
+
+    await query.message.reply_text("أرسل (اليوزر أو الآيدي) للمستلم:", reply_markup=cancel_markup)
+    return TARGET
+
+async def get_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    target_input = update.message.text.strip()
+    target_id = None
+    
+    if not target_input.isdigit():
+        lookup = target_input.lower()
+        if not lookup.startswith('@'): lookup = '@' + lookup
+        
+        if lookup == "@ouui_8":
+            await update.message.reply_text("🔴 الشخص محمي من السبام يا كلب")
+            return ConversationHandler.END
+            
+        if lookup in db['usernames']: target_id = db['usernames'][lookup]
+        else:
+            await update.message.reply_text("🔴 لم أجد هذا اليوزر في قاعدة البيانات. تأكد أنه دخل البوت.", reply_markup=cancel_markup)
+            return TARGET
+    else:
+        target_id = int(target_input)
+
+    if is_vip(target_id):
+        await update.message.reply_text("🔴 لا يمكنك عمل سبام لهذا الشخص لأنه يمتلك حساب محمي (VIP)!")
+        return ConversationHandler.END
+
+    context.user_data['target'] = target_id
+    await update.message.reply_text("ما هو نص الرسالة (الإنذار)؟", reply_markup=cancel_markup)
+    return MSG_TEXT
+
+async def get_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data['msg'] = update.message.text
+    await update.message.reply_text("كم مرة تريد إرسالها؟ (مثال: 5000)", reply_markup=cancel_markup)
+    return COUNT
+
+def build_selection_keyboard(user_id, selected):
+    all_bots = [TOKEN] + db['extra_bots'].get(str(user_id), [])
+    keyboard = []
+    for idx, t in enumerate(all_bots):
+        status = "✅" if t in selected else "❌"
+        name = "البوت الأساسي 👑" if t == TOKEN else f"بوت مساند {idx}"
+        cb_data = f"toggle_{idx}"
+        keyboard.append([InlineKeyboardButton(f"{status} {name}", callback_data=cb_data, style=get_style())])
+    keyboard.append([InlineKeyboardButton("🚀 إرسال الآن (Done)", callback_data="confirm_spam", style=get_style())])
+    keyboard.append([InlineKeyboardButton("❌ إلغاء تماماً", callback_data="cancel_process", style=get_style())])
+    return InlineKeyboardMarkup(keyboard)
+
+async def spam_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try: count = int(update.message.text)
+    except:
+        await update.message.reply_text("⚠️ يرجى إدخال رقم صحيح.", reply_markup=cancel_markup)
+        return COUNT
+
+    context.user_data['count'] = count
+    user_id = str(update.effective_user.id)
+    all_bots = [TOKEN] + db['extra_bots'].get(user_id, [])
+    context.user_data['selected_bots'] = all_bots.copy() 
+
+    text = "⚙️ **اختر البوتات التي تريد الإرسال منها:**\n(اضغط على الزر للتشغيل ✅ أو الإيقاف ❌ ثم اضغط إرسال)"
+    await update.message.reply_text(text, reply_markup=build_selection_keyboard(user_id, context.user_data['selected_bots']), parse_mode="Markdown")
+    return SELECT_BOTS 
+
+async def bot_selection_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    user_id = str(update.effective_user.id)
+    all_bots = [TOKEN] + db['extra_bots'].get(user_id, [])
+    selected = context.user_data.get('selected_bots', [])
+
+    if data.startswith("toggle_"):
+        idx = int(data.split("_")[1])
+        t = all_bots[idx]
+        if t in selected: selected.remove(t)
+        else: selected.append(t)
+        context.user_data['selected_bots'] = selected
+        await query.message.edit_reply_markup(reply_markup=build_selection_keyboard(user_id, selected))
+        return SELECT_BOTS
+
+    elif data == "confirm_spam":
+        if not selected:
+            await query.message.reply_text("⚠️ يجب أن تختار بوت واحد على الأقل (✅) للبدء!")
+            return SELECT_BOTS
+        
+        active_bots = []
+        for t in selected:
+            try: active_bots.append(Bot(token=t))
+            except: pass
+            
+        if not active_bots:
+            await query.message.reply_text("⚠️ التوكنات المحددة غير صالحة.")
+            return ConversationHandler.END
+
+        count = context.user_data['count']
+        target_id = context.user_data['target']
+        msg = context.user_data['msg']
+        real_user_id = update.effective_user.id
+        uid_str = str(real_user_id)
+        
+        if not is_vip(real_user_id):
+            user_data_db = db['users'][uid_str]
+            if user_data_db.get('daily_spams', 0) >= 5 and user_data_db.get('points', 0) > 0:
+                user_data_db['points'] -= 1
+            user_data_db['daily_spams'] = user_data_db.get('daily_spams', 0) + 1
+            save()
+            
+            bot_to_use = active_bots[0]
+            try:
+                username = f"@{update.effective_user.username}" if update.effective_user.username else "بدون معرف"
+                await bot_to_use.send_message(chat_id=target_id, text=f"⚠️ تنبيه: يتم الآن عمل سبام لك من قبل:\nالاسم: {update.effective_user.first_name}\nاليوزر: {username}")
+            except: pass
+        
+        context.application.create_task(run_spam_task(context, real_user_id, count, target_id, msg, active_bots))
+        await query.message.edit_text("✅ جاري بدء الهجوم في الخلفية... يمكنك استخدام البوت بحرية الآن.\nلإيقاف الهجوم أرسل /stp")
+        return ConversationHandler.END
+
+async def run_spam_task(context, user_id, count, target_id, msg, active_bots):
+    active_spams.add(user_id)
+    try:
+        progress_msg = await context.bot.send_message(chat_id=user_id, text=f"🚀 تم تجهيز {len(active_bots)} بوتات خاصة بك...\n" + get_progress_bar(0, count))
+    except: return
+    
+    success = 0
+    for i in range(1, count + 1):
+        if user_id not in active_spams: break
+        bot_to_use = active_bots[(i - 1) % len(active_bots)]
+        try:
+            await bot_to_use.send_message(chat_id=target_id, text=msg)
+            success += 1
+            db['stats']['sent_messages'] += 1
+            if i % (max(1, count // 10)) == 0 or i == count:
+                if user_id in active_spams:
+                    try: await progress_msg.edit_text(get_progress_bar(i, count))
+                    except: pass
+            await asyncio.sleep(0.05) 
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 0.5)
+            try:
+                if user_id not in active_spams: break
+                await bot_to_use.send_message(chat_id=target_id, text=msg)
+                success += 1
+                db['stats']['sent_messages'] += 1
+            except: pass
+        except (Forbidden, BadRequest) as e:
+            error_str = str(e).lower()
+            if "not found" in error_str or "forbidden" in error_str or "blocked" in error_str:
+                try:
+                    await context.bot.send_message(
+                        chat_id=user_id, 
+                        text=f"❌ ERROR: فشل الإرسال!\nالضحية لم يقم بالدخول (Start) للبوت أو قام بحظره. يجب على الضحية تشغيل البوت لتصله الرسائل."
+                    )
+                except: pass
+                break 
+            continue
+        except Exception: continue
+    save()
+    if user_id in active_spams:
+        try: await progress_msg.edit_text(f"✅ تم الإرسال بنجاح!\nتم إرسال {success} من {count} رسالة باستخدام {len(active_bots)} بوتات.")
+        except: pass
+        active_spams.discard(user_id)
+    else:
+        try: await progress_msg.edit_text(f"🛑 تم إيقاف السبام بنجاح!\nتم إرسال {success} من {count} رسالة.")
+        except: pass
+
+async def stop_spam(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id in active_spams:
+        active_spams.discard(user_id)
+        await update.message.reply_text("🛑 جاري إيقاف العملية...")
+    else:
+        await update.message.reply_text("⚠️ لا توجد عملية سبام جارية حالياً لكي يتم إيقافها.")
+
+async def broadcast_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message.text
+    await update.message.reply_text("🚀 جاري الإذاعة للجميع من البوت الأساسي...")
+    success = 0
+    for uid_str in db['users'].keys():
+        try:
+            await context.bot.send_message(chat_id=int(uid_str), text=msg)
+            success += 1
+            await asyncio.sleep(0.05)
+        except RetryAfter as e: await asyncio.sleep(e.retry_after)
+        except: pass
+    await update.message.reply_text(f"✅ تمت الإذاعة إلى {success} عضو بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لوحة التحكم", callback_data='back_to_admin', style=get_style())]]))
+    return ADMIN_MENU
+
+async def ban_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid = int(update.message.text.strip())
+        if uid not in db['banned']: 
+            db['banned'].append(uid)
+            save()
+            try:
+                await context.bot.send_message(chat_id=uid, text="🔴 لقد تم حظرك من استخدام البوت بواسطة الإدارة.")
+            except: pass
+        await update.message.reply_text(f"✅ تم حظر الآيدي {uid} بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+    except: await update.message.reply_text("⚠️ أرسل أرقام فقط.", reply_markup=cancel_markup); return BAN_USER
+    return ADMIN_MENU
+
+async def unban_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid = int(update.message.text.strip())
+        if uid in db['banned']: 
+            db['banned'].remove(uid)
+            save()
+            try:
+                await context.bot.send_message(chat_id=uid, text="🟢 تم فك الحظر عنك، يمكنك الآن العودة لاستخدام البوت.")
+            except: pass
+        await update.message.reply_text(f"✅ تم فك الحظر عن الآيدي {uid} بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+    except: await update.message.reply_text("⚠️ أرسل أرقام فقط.", reply_markup=cancel_markup); return UNBAN_USER
+    return ADMIN_MENU
+
+async def add_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid = int(update.message.text.strip())
+        if uid not in db['admins']: db['admins'].append(uid); save()
+        await update.message.reply_text(f"✅ تم تعيين {uid} كأدمن.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+    except: await update.message.reply_text("⚠️ آيدي رقمي فقط.", reply_markup=cancel_markup); return ADD_ADMIN_ST
+    return ADMIN_MENU
+
+async def del_admin_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid = int(update.message.text.strip())
+        if uid in db['admins']: db['admins'].remove(uid); save()
+        await update.message.reply_text(f"✅ تم إزالة {uid} من الأدمنية.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+    except: await update.message.reply_text("⚠️ آيدي رقمي فقط.", reply_markup=cancel_markup); return DEL_ADMIN_ST
+    return ADMIN_MENU
+
+async def add_code_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.split()
+    if len(text) == 3:
+        code, count, duration = text[0], int(text[1]), text[2]
+        db['codes'][code] = {'count': count, 'duration': duration}
+        save()
+        
+        fancy_msg = (
+            "🌟 **تم إنشاء كود VIP باحترافية!** 🌟\n\n"
+            "📜 **إليك تفاصيل الكود الجديد:**\n"
+            f"🔑 **الكود:** `{code}`\n"
+            f"👥 **العدد المسموح:** `{count}` أشخاص\n"
+            f"⏳ **المدة الزمنية:** `{duration}`\n\n"
+            "✅ *الكود جاهز الآن، يمكنك نسخه ومشاركته مع من تريد!*"
+        )
+        await update.message.reply_text(fancy_msg, parse_mode='Markdown', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+    else:
+        await update.message.reply_text("⚠️ صيغة خاطئة! استخدم: الكود العدد المدة (مثال: Vs 1 15min)", reply_markup=cancel_markup)
+        return ADD_CODE
+    return ADMIN_MENU
+
+async def del_vip_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        uid = update.message.text.strip()
+        if uid in db['users']:
+            db['users'][uid]['vip_expiry'] = 0
+            db['users'][uid]['notified_expiry'] = True 
+            save()
+            try:
+                await context.bot.send_message(chat_id=int(uid), text="⚠️ تم نزع صلاحية VIP منك بواسطة الإدارة. لقد عدت إلى الخطة المجانية.")
+            except: pass
+            await update.message.reply_text(f"✅ تم نزع صلاحية VIP من الآيدي {uid} بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 عودة", callback_data='back_to_admin', style=get_style())]]))
+        else:
+            await update.message.reply_text("⚠️ هذا المستخدم غير موجود بقاعدة البيانات.", reply_markup=cancel_markup)
+            return DEL_VIP_ST
+    except: return DEL_VIP_ST
+    return ADMIN_MENU
+
+async def add_ch_link_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    link = update.message.text.strip()
+    username = link.split('/')[-1] if 't.me/' in link else link
+    if not username.startswith('@'): username = '@' + username
+    if 'channels' not in db: db['channels'] = []
+    db['channels'].append({'username': username, 'link': link})
+    save()
+    await update.message.reply_text(f"✅ تم إضافة القناة {username} بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لوحة التحكم", callback_data='back_to_admin', style=get_style())]]))
+    return ADMIN_MENU
+
+async def del_ch_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    link = update.message.text.strip()
+    username = link.split('/')[-1] if 't.me/' in link else link
+    if not username.startswith('@'): username = '@' + username
+    
+    for ch in db['channels']:
+        if ch['username'].lower() == username.lower() or ch['link'] == link: 
+            db['channels'].remove(ch)
+            break
+    save()
+    await update.message.reply_text("✅ تم حذف القناة بنجاح.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لوحة التحكم", callback_data='back_to_admin', style=get_style())]]))
+    return ADMIN_MENU
+
+async def check_vip_expiry(context: ContextTypes.DEFAULT_TYPE):
+    now = time.time()
+    changed = False
+    for uid, user_data in db['users'].items():
+        expiry = user_data.get('vip_expiry', 0)
+        if 0 < expiry < now and not user_data.get('notified_expiry', True):
+            code_name = user_data.get('vip_code', 'غير معروف')
+            try:
+                await context.bot.send_message(
+                    chat_id=int(uid),
+                    text=f"🔔 إشعار من الإدارة:\nلقد انتهت صلاحية كود الـ VIP الخاص بك ({code_name}) ⏳\nعاد حسابك الآن إلى الخطة المجانية."
+                )
+            except Exception: pass
+            user_data['notified_expiry'] = True
+            changed = True
+    if changed: save()
+
+if __name__ == '__main__':
+    app = ApplicationBuilder().token(TOKEN).build()
+    
+    # ربط نظام الحظر الفوري والتحقق الذكي فئة (group=-1) ليعمل مع كل كليك أو رسالة
+    app.add_handler(TypeHandler(Update, global_security_check), group=-1)
+    
+    app.job_queue.run_repeating(check_vip_expiry, interval=60, first=5)
+    
+    app.add_handler(CommandHandler('stp', stop_spam))
+    app.add_handler(CallbackQueryHandler(check_sub_again_callback, pattern='^check_sub_again$'))
+    app.add_handler(CallbackQueryHandler(cancel_process, pattern='^cancel_process$'))
+    app.add_handler(CallbackQueryHandler(terms_agreed, pattern='^agree_terms$'))
+    app.add_handler(CallbackQueryHandler(show_notes_callback, pattern='^show_notes$'))
+    
+    conv = ConversationHandler(
+        allow_reentry=True,
+        entry_points=[
+            CommandHandler('start', start),
+            CommandHandler('admin', admin_panel),
+            CallbackQueryHandler(start_spam_callback, pattern='^start_spam$'),
+            CallbackQueryHandler(user_add_bot_callback, pattern='^user_add_bot$'),
+            CallbackQueryHandler(user_del_bot_callback, pattern='^user_del_bot$'),
+            CallbackQueryHandler(redeem_code_btn, pattern='^redeem_code_btn$'),
+            CallbackQueryHandler(daily_gift_callback, pattern='^daily_gift$')
+        ],
+        states={
+            WAIT_CAPTCHA: [CallbackQueryHandler(handle_captcha_inline, pattern='^cap_')],
+            WAIT_TERMS: [CallbackQueryHandler(terms_agreed, pattern='^agree_terms$')],
+            TARGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_target)],
+            MSG_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, get_msg)],
+            COUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, spam_action)],
+            SELECT_BOTS: [CallbackQueryHandler(bot_selection_handler, pattern=r'^(toggle_\d+|confirm_spam)$')],
+            ADD_BOT: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_bot_action)],
+            DEL_BOT: [MessageHandler(filters.TEXT & ~filters.COMMAND, del_bot_action)],
+            REDEEM_CODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, redeem_code_action)],
+            
+            ADMIN_MENU: [CallbackQueryHandler(admin_callbacks, pattern='^(stats|broadcast|menu_.*|back_to_admin|btn_.*|top_points)$')],
+            BROADCAST_MSG: [MessageHandler(filters.TEXT & ~filters.COMMAND, broadcast_action)],
+            BAN_USER: [MessageHandler(filters.TEXT & ~filters.COMMAND, ban_action)],
+            UNBAN_USER: [MessageHandler(filters.TEXT & ~filters.COMMAND, unban_action)],
+            ADD_ADMIN_ST: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_admin_action)],
+            DEL_ADMIN_ST: [MessageHandler(filters.TEXT & ~filters.COMMAND, del_admin_action)],
+            ADD_CODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_code_action)],
+            DEL_VIP_ST: [MessageHandler(filters.TEXT & ~filters.COMMAND, del_vip_action)],
+            ADD_CH_LINK: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_ch_link_action)],
+            DEL_CH_ST: [MessageHandler(filters.TEXT & ~filters.COMMAND, del_ch_action)]
+        },
+        fallbacks=[CommandHandler('cancel', cancel_process)]
+    )
+    
+    app.add_handler(conv)
+    app.run_polling()
